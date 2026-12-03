@@ -1,0 +1,1 @@
+# activador_de_cargas_rasberrypi
