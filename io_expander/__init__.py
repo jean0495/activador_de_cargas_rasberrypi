@@ -2,6 +2,7 @@
 from .comunicacion import ComunicacionI2C, ErrorComunicacion
 from .escritura import Escritura
 from .lectura import Lectura
-from .reles import Reles
+from .reles import Reles, SinControl
 
-__all__ = ["ComunicacionI2C", "ErrorComunicacion", "Escritura", "Lectura", "Reles"]
+__all__ = ["ComunicacionI2C", "ErrorComunicacion", "Escritura", "Lectura",
+           "Reles", "SinControl"]

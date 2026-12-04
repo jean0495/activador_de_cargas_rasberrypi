@@ -1,19 +1,45 @@
-"""Módulo de relés: control de relés por número a través del MCP23017 (+ 74LS541)."""
+"""Módulo de relés: control por número a través del MCP23017 y el 74LS541.
+Habilitación del buffer por /G1 (PB7) y lectura de la llave maestra (PB6)."""
 from .comunicacion import ComunicacionI2C
 from .registros import PUERTOS
 from .utilidades import validar_puerto, validar_pin, modificar_bit
 
 
+class SinControl(Exception):
+    """La llave maestra no le da el control a esta Raspberry."""
+
+
 class Reles:
-    def __init__(self, com: ComunicacionI2C, mapa: dict, activo_en_bajo: bool = True):
+    def __init__(self, com: ComunicacionI2C, mapa: dict, activo_en_bajo: bool = True,
+                 habilitacion: tuple | None = None, habilitacion_activa_en_bajo: bool = True,
+                 llave: tuple | None = None):
         self.com = com
         self.activo_en_bajo = activo_en_bajo
+        self.hab_en_bajo = habilitacion_activa_en_bajo
         self.mapa = {int(n): (validar_puerto(p), validar_pin(pin))
                      for n, (p, pin) in mapa.items()}
-        if len(set(self.mapa.values())) != len(self.mapa):
-            raise ValueError("Dos relés comparten el mismo pin en el mapa.")
+        self.habilitacion = self._pin(habilitacion)
+        self.llave = self._pin(llave)
+        usados = list(self.mapa.values()) + [x for x in (self.habilitacion, self.llave) if x]
+        if len(set(usados)) != len(usados):
+            raise ValueError("Hay pines repetidos entre relés, habilitación y llave.")
 
-    # --- Internos ---
+    # ------------------------------------------------------------ internos
+    @staticmethod
+    def _pin(par):
+        if par is None:
+            return None
+        p, pin = par
+        return validar_puerto(p), validar_pin(pin)
+
+    def _bit(self, par, reg: str) -> bool:
+        p, pin = par
+        return bool((self.com.leer_registro(PUERTOS[p][reg]) >> pin) & 1)
+
+    def _poner_bit(self, par, reg: str, valor: bool):
+        p, pin = par
+        modificar_bit(self.com, PUERTOS[p][reg], pin, valor)
+
     def numeros(self) -> list[int]:
         return sorted(self.mapa)
 
@@ -23,47 +49,95 @@ class Reles:
         return self.mapa[n]
 
     def _mascaras(self) -> dict[str, int]:
-        """Pines usados por relés en cada puerto."""
         m = {}
         for p, pin in self.mapa.values():
             m[p] = m.get(p, 0) | (1 << pin)
         return m
 
     def _nivel(self, encendido: bool) -> bool:
-        """Nivel eléctrico del pin para el estado pedido."""
+        """Nivel del pin de un relé para el estado pedido."""
         return (not encendido) if self.activo_en_bajo else bool(encendido)
 
     def _a_estado(self, nivel: bool) -> bool:
         return (not nivel) if self.activo_en_bajo else nivel
 
-    # --- Ciclo de vida ---
+    def _nivel_hab(self, habilitar: bool) -> bool:
+        """Nivel de PB7 para habilitar o deshabilitar el buffer."""
+        return (not habilitar) if self.hab_en_bajo else bool(habilitar)
+
+    # ------------------------------------------------------------ llave y habilitación
+    def tengo_control(self) -> bool:
+        """True si la llave selecciona esta Raspberry (PB6 en 0)."""
+        if self.llave is None:
+            return True
+        return not self._bit(self.llave, "GPIO")
+
+    def habilitar(self):
+        if self.habilitacion:
+            self._poner_bit(self.habilitacion, "OLAT", self._nivel_hab(True))
+
+    def deshabilitar(self):
+        if self.habilitacion:
+            self._poner_bit(self.habilitacion, "OLAT", self._nivel_hab(False))
+
+    def habilitado(self):
+        """True/False según PB7; None si no hay pin de habilitación."""
+        if self.habilitacion is None:
+            return None
+        if self._bit(self.habilitacion, "IODIR"):      # sigue como entrada: la pull-up deshabilita
+            return False
+        return self._bit(self.habilitacion, "OLAT") == self._nivel_hab(True)
+
+    def estado_sistema(self) -> dict:
+        return {"control": self.tengo_control(), "habilitado": self.habilitado()}
+
+    # ------------------------------------------------------------ ciclo de vida
     def inicializar(self) -> str:
-        """Pone los pines de relés como salida SIN encender ninguno.
-        Los pines que ya eran salida conservan su estado (reinicio sin saltos)."""
+        """Orden seguro: llave como entrada, PB7 deshabilitado, relés apagados como
+        salida y, al final, PB7 habilitado. Los pines que ya eran salida conservan su estado."""
+        # 1) Llave: entrada con pull-up interna
+        if self.llave:
+            self._poner_bit(self.llave, "GPPU", True)
+            self._poner_bit(self.llave, "IODIR", True)
+        # 2) Habilitación: primero el latch en "deshabilitado", después salida
+        if self.habilitacion and self._bit(self.habilitacion, "IODIR"):
+            self._poner_bit(self.habilitacion, "OLAT", self._nivel_hab(False))
+            self._poner_bit(self.habilitacion, "IODIR", False)
+        # 3) Relés como salida sin encender ninguno
         hubo_cambios = False
         for p, mascara in self._mascaras().items():
             regs = PUERTOS[p]
             iodir = self.com.leer_registro(regs["IODIR"])
-            pendientes = iodir & mascara          # pines de relé aún como entrada
+            pendientes = iodir & mascara
             if not pendientes:
                 continue
             hubo_cambios = True
             olat = self.com.leer_registro(regs["OLAT"])
             olat = (olat | pendientes) if self.activo_en_bajo else (olat & ~pendientes)
-            self.com.escribir_registro(regs["OLAT"], olat & 0xFF)           # 1) apagado
-            self.com.escribir_registro(regs["IODIR"], iodir & ~mascara & 0xFF)  # 2) salidas
+            self.com.escribir_registro(regs["OLAT"], olat & 0xFF)
+            self.com.escribir_registro(regs["IODIR"], iodir & ~mascara & 0xFF)
+        # 4) Sin control: dejar el latch en apagado
+        if not self.tengo_control():
+            self.apagar_todos()
+        # 5) Habilitar al final (la llave sobre /G2 decide si el buffer conduce)
+        self.habilitar()
         return "inicializados (todos apagados)" if hubo_cambios else "estado conservado"
 
     def liberar(self):
-        """Apaga todos y deja los pines como entrada (salidas del MCP en alta impedancia)."""
+        """Deshabilita, apaga todos y deja relés y PB7 como entrada."""
+        self.deshabilitar()
         self.apagar_todos()
         for p, mascara in self._mascaras().items():
             reg = PUERTOS[p]["IODIR"]
             self.com.escribir_registro(reg, self.com.leer_registro(reg) | mascara)
+        if self.habilitacion:
+            self._poner_bit(self.habilitacion, "IODIR", True)
 
-    # --- Control individual ---
+    # ------------------------------------------------------------ control individual
     def fijar(self, n: int, encendido: bool):
         p, pin = self._canal(n)
+        if encendido and not self.tengo_control():
+            raise SinControl("la llave maestra no selecciona esta Raspberry.")
         if (self.com.leer_registro(PUERTOS[p]["IODIR"]) >> pin) & 1:
             raise ValueError(f"El relé {n} no está inicializado (usa 'reles init').")
         modificar_bit(self.com, PUERTOS[p]["OLAT"], pin, self._nivel(encendido))
@@ -79,8 +153,10 @@ class Reles:
         self.fijar(n, nuevo)
         return nuevo
 
-    # --- Control grupal (una escritura por puerto: cambian a la vez) ---
+    # ------------------------------------------------------------ control grupal
     def fijar_todos(self, encendido: bool):
+        if encendido and not self.tengo_control():
+            raise SinControl("la llave maestra no selecciona esta Raspberry.")
         alto = self._nivel(encendido)
         for p, mascara in self._mascaras().items():
             reg = PUERTOS[p]["OLAT"]
@@ -91,7 +167,7 @@ class Reles:
     def apagar_todos(self):
         self.fijar_todos(False)
 
-    # --- Estado ordenado (lo que el programa mandó; el real vendrá de los auxiliares) ---
+    # ------------------------------------------------------------ estado ordenado
     def estado(self, n: int) -> bool:
         p, pin = self._canal(n)
         return self._a_estado(bool((self.com.leer_registro(PUERTOS[p]["OLAT"]) >> pin) & 1))
