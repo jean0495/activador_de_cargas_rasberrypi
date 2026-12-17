@@ -1,5 +1,11 @@
 """Capa de comunicación I2C con el MCP23017."""
+import fcntl
+import os
+from contextlib import contextmanager
+
 from smbus2 import SMBus
+
+RUTA_BLOQUEO = "/tmp/proyecto_io_i2c.lock"
 
 
 class ErrorComunicacion(Exception):
@@ -11,6 +17,8 @@ class ComunicacionI2C:
         self.bus_num = bus
         self.direccion = direccion
         self._bus = None
+        self._fd_bloqueo = None
+        self._nivel_bloqueo = 0
 
     # --- Ciclo de vida ---
     def abrir(self):
@@ -20,11 +28,19 @@ class ComunicacionI2C:
             except (FileNotFoundError, PermissionError) as e:
                 raise ErrorComunicacion(
                     f"No se pudo abrir /dev/i2c-{self.bus_num}: {e}") from e
+        if self._fd_bloqueo is None:
+            try:
+                self._fd_bloqueo = os.open(RUTA_BLOQUEO, os.O_CREAT | os.O_RDWR, 0o666)
+            except PermissionError:
+                self._fd_bloqueo = os.open(RUTA_BLOQUEO, os.O_RDONLY)
 
     def cerrar(self):
         if self._bus is not None:
             self._bus.close()
             self._bus = None
+        if self._fd_bloqueo is not None:
+            os.close(self._fd_bloqueo)
+            self._fd_bloqueo = None
 
     def __enter__(self):
         self.abrir()
@@ -32,6 +48,24 @@ class ComunicacionI2C:
 
     def __exit__(self, *exc):
         self.cerrar()
+
+    # --- Bloqueo entre procesos (consola, vigilante, pruebas) ---
+    @contextmanager
+    def bloqueo(self):
+        """Exclusión entre procesos para operaciones de leer-modificar-escribir.
+        Es reentrante dentro del mismo proceso."""
+        if self._fd_bloqueo is None:
+            yield
+            return
+        if self._nivel_bloqueo == 0:
+            fcntl.flock(self._fd_bloqueo, fcntl.LOCK_EX)
+        self._nivel_bloqueo += 1
+        try:
+            yield
+        finally:
+            self._nivel_bloqueo -= 1
+            if self._nivel_bloqueo == 0:
+                fcntl.flock(self._fd_bloqueo, fcntl.LOCK_UN)
 
     # --- Acceso a registros ---
     def _verificar(self):
